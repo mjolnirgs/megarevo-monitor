@@ -15,7 +15,11 @@ against the real display.
 """
 from __future__ import annotations
 
+import errno
 import json
+import os
+import socket
+import stat
 import shutil
 import signal
 import struct
@@ -116,14 +120,58 @@ def read_point(
 
 def submit_passive_check(command_file: str, host_name: str, service: str, status: int, message: str) -> None:
     """Append a PROCESS_SERVICE_CHECK_RESULT external command to the Nagios
-    command pipe. status: 0=OK 1=WARNING 2=CRITICAL 3=UNKNOWN."""
+    command pipe. status: 0=OK 1=WARNING 2=CRITICAL 3=UNKNOWN.
+
+    Opened O_NONBLOCK on purpose. A plain open() of a FIFO for writing
+    blocks until a reader exists, and if Nagios exits or restarts at the
+    wrong moment (e.g. a reload that bails out on a config error) the
+    poller can block forever on a pipe inode Nagios has already unlinked.
+    That hung the poller for hours on 2026-12-18 (07:20 CST) and every
+    passive service went stale. With O_NONBLOCK, "no reader" is an
+    immediate ENXIO: we log it and drop this one result instead.
+    Also refuses to write to anything that isn't a FIFO, so a missing pipe
+    is never "created" as a regular file Nagios can't read.
+    """
     ts = int(time.time())
     line = f"[{ts}] PROCESS_SERVICE_CHECK_RESULT;{host_name};{service};{status};{message}\n"
     try:
-        with open(command_file, "a") as f:
-            f.write(line)
+        if not stat.S_ISFIFO(os.stat(command_file).st_mode):
+            log.error("Nagios command file %s is not a FIFO; not writing (is nagios4 running?)", command_file)
+            return
+        fd = os.open(command_file, os.O_WRONLY | os.O_NONBLOCK | os.O_APPEND)
+    except FileNotFoundError:
+        log.error("Nagios command file %s missing (nagios4 down?); dropping %s result", command_file, service)
+        return
+    except OSError as e:
+        if e.errno == errno.ENXIO:
+            log.error("Nagios command pipe has no reader (nagios4 restarting?); dropping %s result", service)
+        else:
+            log.error("Could not open Nagios command file %s: %s", command_file, e)
+        return
+    try:
+        os.write(fd, line.encode())
     except OSError as e:
         log.error("Could not write to Nagios command file %s: %s", command_file, e)
+    finally:
+        os.close(fd)
+
+
+def sd_notify(msg: str) -> None:
+    """Minimal sd_notify (no libsystemd dependency). No-op unless systemd set
+    NOTIFY_SOCKET, i.e. the unit is Type=notify. Used for READY=1 at start
+    and WATCHDOG=1 once per completed cycle, so systemd kills and restarts
+    the poller if a cycle ever hangs again for any reason."""
+    addr = os.environ.get("NOTIFY_SOCKET")
+    if not addr:
+        return
+    if addr.startswith("@"):
+        addr = "\0" + addr[1:]
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.connect(addr)
+            sock.sendall(msg.encode())
+    except OSError as e:
+        log.debug("sd_notify(%s) failed: %s", msg, e)
 
 
 def write_nut_dummy_file(readings: dict[str, Any], battery_charge_low: float, on_grid_confirmed: bool) -> None:
@@ -470,6 +518,7 @@ def run() -> int:
     hold_connection_open = False
 
     transport = make_transport(cfg)
+    sd_notify("READY=1")
 
     while not _shutdown:
         cycle_start = time.time()
@@ -477,6 +526,7 @@ def run() -> int:
             transport.connect()
         except ModbusTransportError as e:
             log.error("Could not connect (%s); retrying next cycle.", e)
+            sd_notify("WATCHDOG=1")
             time.sleep(interval)
             continue
 
@@ -694,6 +744,7 @@ def run() -> int:
                     status, msg = 0, "OK"
                 submit_passive_check(command_file, host_name, services["discharge_watchdog"], status, msg)
 
+        sd_notify("WATCHDOG=1")
         elapsed_cycle = time.time() - cycle_start
         time.sleep(max(0.0, interval - elapsed_cycle))
 

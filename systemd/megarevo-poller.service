@@ -6,7 +6,11 @@ StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=notify
+# The poller sends READY=1 at start and WATCHDOG=1 after every cycle; if a
+# cycle ever hangs (e.g. blocked on the Nagios command pipe), systemd kills
+# and restarts it after WatchdogSec.
+WatchdogSec=300
 User=megarevo
 Group=megarevo
 # Only needed if connection.type is "serial" (RS485 fallback) in
@@ -14,7 +18,7 @@ Group=megarevo
 # solarman/WiFi-dongle transport, which needs no device group at all.
 SupplementaryGroups=dialout
 ExecStart=/var/lib/megarevo-monitor/venv/bin/python /opt/megarevo-monitor/poller.py
-Restart=on-failure
+Restart=always
 RestartSec=15
 
 Environment=MEGAREVO_VAR_DIR=/var/lib/megarevo-monitor
